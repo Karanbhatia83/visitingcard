@@ -252,13 +252,12 @@ reels to your device.
 - **Page:** `src/app/reels/page.tsx` — paste a reel link, preview it, download.
 - **Resolver:** `src/lib/instagram.ts` — parses any reel/post/tv URL shape and
   resolves the direct video URL via Instagram's **logged-out web GraphQL
-  queries**, sent to `/api/graphql` exactly the way the anonymous website does:
-  it grabs an anonymous `csrftoken` cookie and the `lsd` token from the
-  homepage first, then tries the shortcode query (`doc_id` →
-  `xdt_api__v1__media__shortcode__web_info`) and, if that fails, the media-id
-  query the logged-out post page runs (`xig_polaris_media`). This works from
-  server/datacenter IPs without any user login. Scraping the embed page is
-  kept as a last-resort fallback.
+  query**, sent to `/api/graphql` the way the anonymous website does: the
+  media-id query the logged-out post page runs (`xig_polaris_media`), with a
+  self-issued `lsd` token, so it is a single request with no page load and no
+  cookies. If that is refused it loads the reel page, then the embed page,
+  reading the video straight from the page and retrying the query with that
+  page's own tokens.
 - **API:** `POST /api/reels` returns `{ author, caption, thumbnailUrl,
   downloadUrl }`. The video streams through `GET /api/reels/download`, which
   forces an attachment and is **locked to Instagram/Facebook CDN hosts** so it
@@ -269,16 +268,17 @@ It requires no authentication and is excluded from the auth-gated routes.
 **Caveats.** Only **public** reels work — private accounts need a logged-in
 session and are intentionally out of scope. Instagram **changes this surface
 every few months**: in late 2026 it started answering logged-out
-`/graphql/query` calls with 401 `require_login` for every post (which broke
-every download until the resolver moved to `/api/graphql` + `lsd`), and it
-rotates the GraphQL `doc_id`s. If resolution starts failing site-wide, check the
-`[reels]` warnings in the Netlify function logs, then refresh
-`SHORTCODE_QUERY` / `MEDIA_ID_QUERY` in `src/lib/instagram.ts` with the current
-values (grab them from a logged-out browser's network tab, or from an
-up-to-date scraper like [yt-dlp](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/instagram.py)
+`/graphql/query` calls with 401 `require_login` for every post, then began
+redirecting the homepage to the login page for cloud-server IPs (which broke
+every download while the resolver still fetched its tokens from the homepage),
+and it rotates the GraphQL `doc_id`s. If resolution starts failing site-wide,
+check the `[reels]` warnings in the server's function logs, then refresh
+`MEDIA_ID_QUERY` in `src/lib/instagram.ts` with the current value (grab it from
+a logged-out browser's network tab, or from an up-to-date scraper like
+[yt-dlp](https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/instagram.py)
 or [instaloader](https://github.com/instaloader/instaloader)). Instagram may
-also rate-limit a busy IP; for heavy use, route requests through a residential
-proxy or add a `sessionid` cookie. Please download only content you have the right to
+also rate-limit or block a busy cloud IP; if it does, set
+`DOWNLOADER_PROXY_URL` (see the YouTube section below). Please download only content you have the right to
 save.
 
 ## Bonus utility: YouTube Downloader
@@ -310,9 +310,22 @@ YouTube videos **and Shorts** as MP4 — or audio only as M4A.
 **Caveats.** Only **public** videos work — private, members-only and
 age-restricted videos need a signed-in account and are out of scope. Live
 streams can be downloaded after they end. YouTube regularly tightens what
-anonymous clients may download and may block busy datacenter IPs; if downloads
-start failing site-wide, update `youtubei.js` first (`npm i youtubei.js@latest`)
-and adjust the `CLIENTS` list in `src/lib/youtube.ts`. Very long videos at
+anonymous clients may download; if downloads start failing with a format or
+parsing error, update `youtubei.js` first (`npm i youtubei.js@latest`) and
+adjust the `CLIENTS` list in `src/lib/youtube.ts`. Very long videos at
 1080p can be several hundred MB and are assembled in the browser's memory —
 pick a lower quality on older phones. Please download only content you have
 the right to save.
+
+**Cloud hosting and the "not a bot" check.** YouTube answers most requests
+from cloud-provider IP ranges (Vercel, Netlify, AWS, …) with *"Sign in to
+confirm you're not a bot"*, whatever client or token is used, so on such a host
+most videos fail with a 503. Instagram applies a milder version of the same
+block. No code change gets around it: the requests have to leave from a
+non-datacenter address. Set `DOWNLOADER_PROXY_URL` to an HTTP(S) proxy with a
+residential or ISP address (`http://user:pass@host:port`) and both downloaders
+send their Instagram / YouTube calls through it (`src/lib/upstream.ts`). The
+proxy must keep one exit IP for a whole download (a "sticky session"), because
+YouTube signs stream links for the IP that asked for them. Video bytes pass
+through the proxy, so expect its traffic to be metered. Running the app on a
+home or office connection needs no proxy.
