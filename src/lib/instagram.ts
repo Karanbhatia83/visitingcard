@@ -1,19 +1,28 @@
 // Instagram Reel resolver.
 //
 // Given a public Instagram reel/post URL, resolve it to a direct, downloadable
-// video URL plus a little metadata (thumbnail, caption, author). We use the
-// same logged-out web GraphQL queries Instagram's own website makes for
-// anonymous visitors, sent to `/api/graphql` with the page's `lsd` token, and
-// fall back to scraping the embed page if those are blocked.
+// video URL plus a little metadata (thumbnail, caption, author), the way a
+// logged-out visitor's browser does. In order:
+//
+//   1. Ask `/api/graphql` for the post directly — a single request, no page
+//      load needed.
+//   2. Load the reel page, then its embed page. Each either carries the media
+//      inline or hands out tokens to retry the GraphQL query with.
 //
 // This only works for PUBLIC content — private accounts require a logged-in
 // session and are intentionally out of scope.
 //
-// History: until late 2026 the shortcode query could be POSTed to
-// `/graphql/query` with only an anonymous csrftoken. Instagram now answers
-// those logged-out calls with 401 `{"require_login": true}` for every post, so
-// the queries go to `/api/graphql` instead, which additionally requires the
-// `lsd` token embedded in the homepage HTML (header `X-FB-LSD` + form field).
+// History:
+// - Until late 2026 the shortcode query could be POSTed to `/graphql/query`
+//   with only an anonymous csrftoken. Instagram now answers that with 401
+//   `{"require_login": true}`, so queries go to `/api/graphql`, which wants an
+//   `lsd` token (header `X-FB-LSD` + form field `lsd`).
+// - The token used to be scraped from the homepage. From cloud-hosting IPs the
+//   homepage answers with a 302 to the login page, which broke every download
+//   in production. The endpoint only checks that header and form field carry
+//   the SAME token, so we now generate one ourselves and need no page at all.
+
+import { upstreamFetch } from './upstream';
 
 /** Instagram's public web app id — sent as X-IG-App-ID on web API calls. */
 const IG_APP_ID = '936619743392459';
@@ -21,18 +30,12 @@ const IG_APP_ID = '936619743392459';
 /** Sent as X-ASBD-ID by the logged-out web app on `/api/graphql` calls. */
 const IG_ASBD_ID = '359341';
 
-// Instagram's persisted GraphQL queries. Instagram rotates these doc_ids
-// periodically; if resolution starts failing site-wide, these are the first
-// thing to refresh (grab the current values from a logged-out browser's
-// network tab, or from an up-to-date scraper like yt-dlp or instaloader).
-//
-// 1) Post/reel by shortcode → xdt_api__v1__media__shortcode__web_info.items[0]
-const SHORTCODE_QUERY = {
-  docId: '27128499623469141',
-  friendlyName: 'PolarisPostActionLoadPostQueryQuery',
-} as const;
-// 2) Post/reel by numeric media id → xig_polaris_media.if_not_gated_logged_out
-//    (the query the logged-out desktop post page itself runs).
+// The persisted GraphQL query the logged-out desktop post page itself runs,
+// keyed by numeric media id → xig_polaris_media.if_not_gated_logged_out.
+// Instagram rotates doc_ids periodically; if resolution starts failing
+// site-wide, this is the first thing to refresh (grab the current value from a
+// logged-out browser's network tab, or from an up-to-date scraper like yt-dlp
+// or instaloader).
 const MEDIA_ID_QUERY = {
   docId: '27130156389949648',
   friendlyName: 'PolarisLoggedOutDesktopWWWPostRootContentQuery',
@@ -41,6 +44,9 @@ const MEDIA_ID_QUERY = {
 const DESKTOP_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
+
+/** Keeps a stalled Instagram request from hanging the serverless function. */
+const REQUEST_TIMEOUT_MS = 10_000;
 
 export interface ReelMedia {
   shortcode: string;
@@ -126,20 +132,34 @@ export function shortcodeToMediaId(shortcode: string): string | null {
 }
 
 interface WebSession {
+  lsdToken: string;
+  /** Anonymous cookies handed out by an Instagram page, if we loaded one. */
   cookie: string;
   csrfToken: string;
-  lsdToken: string;
 }
 
 /**
- * Instagram's logged-out GraphQL endpoint needs two anonymous tokens, both
- * handed out by the homepage: the `csrftoken` cookie (echoed back as the
- * `X-CSRFToken` header) and the `lsd` token embedded in the page's inline
- * JSON (sent as `X-FB-LSD` header AND `lsd` form field). Without the lsd token
- * the endpoint answers "Rate limit exceeded"; without the cookie it returns 403.
+ * A session that needs no request to Instagram: `/api/graphql` accepts any
+ * `lsd` token from a logged-out caller as long as the `X-FB-LSD` header and
+ * the `lsd` form field agree.
  */
-async function getWebSession(): Promise<WebSession | null> {
-  const res = await fetch('https://www.instagram.com/', {
+function selfIssuedSession(): WebSession {
+  let lsdToken = '';
+  for (let i = 0; i < 11; i++) {
+    lsdToken += SHORTCODE_ALPHABET[Math.floor(Math.random() * SHORTCODE_ALPHABET.length)];
+  }
+  return { lsdToken, cookie: '', csrfToken: '' };
+}
+
+interface WebPage {
+  html: string;
+  /** Tokens the page handed out, when it carried an `lsd` token. */
+  session: WebSession | null;
+}
+
+/** Load an Instagram page the way a logged-out browser navigation would. */
+async function fetchPage(url: string): Promise<WebPage | null> {
+  const res = await upstreamFetch(url, {
     headers: {
       'User-Agent': DESKTOP_UA,
       Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -148,18 +168,19 @@ async function getWebSession(): Promise<WebSession | null> {
       'Sec-Fetch-Mode': 'navigate',
       'Sec-Fetch-Site': 'none',
     },
+    // A redirect here means "log in first" — following it gains nothing.
     redirect: 'manual',
     cache: 'no-store',
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
   if (!res.ok) {
-    console.warn(`[reels] instagram homepage returned ${res.status}`);
+    console.warn(`[reels] ${url} returned ${res.status}`);
     return null;
   }
 
-  const setCookies = res.headers.getSetCookie?.() ?? [];
   const pairs: string[] = [];
   let csrfToken = '';
-  for (const c of setCookies) {
+  for (const c of res.headers.getSetCookie?.() ?? []) {
     const [pair] = c.split(';');
     const eq = pair.indexOf('=');
     if (eq === -1) continue;
@@ -174,14 +195,10 @@ async function getWebSession(): Promise<WebSession | null> {
     html.match(/\["LSD",\[\],\{"token":"([^"]+)"/)?.[1] ??
     html.match(/"lsd":\{"token":"([^"]+)"/)?.[1] ??
     '';
-
-  if (!csrfToken || !lsdToken) {
-    console.warn(
-      `[reels] instagram homepage gave no ${!csrfToken ? 'csrftoken' : 'lsd token'}`
-    );
-    return null;
-  }
-  return { cookie: pairs.join('; '), csrfToken, lsdToken };
+  return {
+    html,
+    session: lsdToken ? { lsdToken, cookie: pairs.join('; '), csrfToken } : null,
+  };
 }
 
 /**
@@ -204,29 +221,32 @@ async function postGraphql(
     variables: JSON.stringify(variables),
   });
 
-  const res = await fetch('https://www.instagram.com/api/graphql', {
+  const headers: Record<string, string> = {
+    'User-Agent': DESKTOP_UA,
+    Accept: '*/*',
+    'Accept-Language': 'en-US,en;q=0.9',
+    'Content-Type': 'application/x-www-form-urlencoded',
+    Origin: 'https://www.instagram.com',
+    Referer: `https://www.instagram.com/reel/${shortcode}/`,
+    'X-IG-App-ID': IG_APP_ID,
+    'X-ASBD-ID': IG_ASBD_ID,
+    'X-IG-WWW-Claim': '0',
+    'X-FB-LSD': session.lsdToken,
+    'X-FB-Friendly-Name': query.friendlyName,
+    'X-Requested-With': 'XMLHttpRequest',
+    'Sec-Fetch-Dest': 'empty',
+    'Sec-Fetch-Mode': 'cors',
+    'Sec-Fetch-Site': 'same-origin',
+  };
+  if (session.cookie) headers.Cookie = session.cookie;
+  if (session.csrfToken) headers['X-CSRFToken'] = session.csrfToken;
+
+  const res = await upstreamFetch('https://www.instagram.com/api/graphql', {
     method: 'POST',
-    headers: {
-      'User-Agent': DESKTOP_UA,
-      Accept: '*/*',
-      'Accept-Language': 'en-US,en;q=0.9',
-      'Content-Type': 'application/x-www-form-urlencoded',
-      Origin: 'https://www.instagram.com',
-      Referer: `https://www.instagram.com/reel/${shortcode}/`,
-      'X-IG-App-ID': IG_APP_ID,
-      'X-ASBD-ID': IG_ASBD_ID,
-      'X-IG-WWW-Claim': '0',
-      'X-CSRFToken': session.csrfToken,
-      'X-FB-LSD': session.lsdToken,
-      'X-FB-Friendly-Name': query.friendlyName,
-      'X-Requested-With': 'XMLHttpRequest',
-      'Sec-Fetch-Dest': 'empty',
-      'Sec-Fetch-Mode': 'cors',
-      'Sec-Fetch-Site': 'same-origin',
-      Cookie: session.cookie,
-    },
-    body,
+    headers,
+    body: body.toString(),
     cache: 'no-store',
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
 
   const text = await res.text();
@@ -239,7 +259,9 @@ async function postGraphql(
   try {
     return JSON.parse(text);
   } catch {
-    console.warn(`[reels] ${query.friendlyName} ${shortcode}: non-JSON body`);
+    console.warn(
+      `[reels] ${query.friendlyName} ${shortcode}: non-JSON body ${text.slice(0, 120)}`
+    );
     return null;
   }
 }
@@ -271,70 +293,65 @@ function mediaFromItem(shortcode: string, item: any): ReelMedia {
 }
 
 /**
- * Strategy 1: the shortcode → web_info query. Same persisted query the site
- * used on `/graphql/query`, now sent to `/api/graphql` with the lsd token.
+ * Turn an `xig_polaris_media` object — as returned by the GraphQL query and
+ * inlined in the logged-out reel page — into a reel, or null if it is absent.
  */
-async function resolveViaShortcodeQuery(
-  session: WebSession,
-  shortcode: string
-): Promise<ReelMedia | null> {
-  const data = await postGraphql(session, shortcode, SHORTCODE_QUERY, {
-    shortcode,
-    __relay_internal__pv__PolarisAIGMMediaWebLabelEnabledrelayprovider: false,
-  });
-  const item = data?.data?.xdt_api__v1__media__shortcode__web_info?.items?.[0];
-  if (!item) {
-    if (data?.errors) {
-      console.warn(`[reels] shortcode query ${shortcode}: ${JSON.stringify(data.errors[0])}`);
-    }
-    return null;
+function mediaFromPolaris(shortcode: string, media: any): ReelMedia | null {
+  const item = media?.if_not_gated_logged_out;
+  if (item) return mediaFromItem(shortcode, item);
+  if (media?.gating_ruling) {
+    // Age/region/"followers only" gates need a logged-in viewer.
+    throw new ReelError(
+      'That reel can only be viewed when logged in to Instagram, so it cannot be downloaded here.',
+      403
+    );
   }
-  return mediaFromItem(shortcode, item);
+  return null;
 }
 
-/**
- * Strategy 2: the query the logged-out desktop post page itself runs, keyed by
- * numeric media id. Uses a different doc_id, so it keeps working if Instagram
- * retires the shortcode one (and vice versa).
- */
-async function resolveViaMediaIdQuery(
-  session: WebSession,
-  shortcode: string
-): Promise<ReelMedia | null> {
+/** The query the logged-out desktop post page itself runs, keyed by media id. */
+async function resolveViaGraphql(session: WebSession, shortcode: string): Promise<ReelMedia | null> {
   const mediaId = shortcodeToMediaId(shortcode);
   if (!mediaId) return null;
 
   const data = await postGraphql(session, shortcode, MEDIA_ID_QUERY, { media_id: mediaId });
-  const media = data?.data?.xig_polaris_media;
-  const item = media?.if_not_gated_logged_out;
-  if (!item) {
-    if (media?.gating_ruling) {
-      // Age/region/"followers only" gates need a logged-in viewer.
-      throw new ReelError(
-        'That reel can only be viewed when logged in to Instagram, so it cannot be downloaded here.',
-        403
-      );
-    }
-    if (data?.errors) {
-      console.warn(`[reels] media_id query ${shortcode}: ${JSON.stringify(data.errors[0])}`);
-    }
-    return null;
+  const media = mediaFromPolaris(shortcode, data?.data?.xig_polaris_media);
+  if (!media) {
+    console.warn(
+      `[reels] graphql ${shortcode}: no media ${JSON.stringify(data?.errors?.[0] ?? data ?? null).slice(0, 200)}`
+    );
   }
-  return mediaFromItem(shortcode, item);
+  return media;
 }
 
-/** Strategy 3: scrape the video url / og:video from the public embed page. */
-async function resolveViaEmbed(shortcode: string): Promise<ReelMedia | null> {
-  const res = await fetch(`https://www.instagram.com/reel/${shortcode}/embed/captioned/`, {
-    headers: { 'User-Agent': DESKTOP_UA, Accept: 'text/html' },
-    cache: 'no-store',
-  });
-  if (!res.ok) return null;
+/** Depth-first search of parsed JSON for the first value stored under `key`. */
+function findKey(node: unknown, key: string): unknown {
+  if (!node || typeof node !== 'object') return undefined;
+  if (!Array.isArray(node) && key in node) return (node as Record<string, unknown>)[key];
+  for (const value of Object.values(node)) {
+    const found = findKey(value, key);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
 
-  const html = await res.text();
+/** The logged-out reel page inlines the same `xig_polaris_media` as the query. */
+function resolveFromReelPage(shortcode: string, html: string): ReelMedia | null {
+  const scripts = html.matchAll(/<script type="application\/json"[^>]*>([\s\S]*?)<\/script>/g);
+  for (const [, json] of scripts) {
+    if (!json.includes('xig_polaris_media')) continue;
+    try {
+      const media = mediaFromPolaris(shortcode, findKey(JSON.parse(json), 'xig_polaris_media'));
+      if (media) return media;
+    } catch (e) {
+      if (e instanceof ReelError) throw e;
+    }
+  }
+  return null;
+}
 
-  // The embed page inlines the media as an escaped JSON blob; the video url
-  // is the most reliable field to pull out of it.
+/** The embed page inlines the video url as an escaped JSON blob. */
+function resolveFromEmbedPage(shortcode: string, html: string): ReelMedia | null {
   const videoUrl =
     matchJsonString(html, 'video_url') ??
     matchMeta(html, 'og:video') ??
@@ -366,7 +383,18 @@ function matchJsonString(html: string, key: string): string | null {
   const re = new RegExp(`\\\\?"${key}\\\\?":\\\\?"((?:[^"\\\\]|\\\\.)*?)\\\\?"`);
   const m = html.match(re);
   if (!m) return null;
-  return decodeHtml(m[1].replace(/\\u0026/g, '&').replace(/\\\//g, '/').replace(/\\"/g, '"'));
+
+  // The blob is JSON nested inside a JSON string, so a value can be escaped
+  // twice (`https:\\\/\\\/…`). Unescape once per level.
+  let value = m[1];
+  for (let level = 0; level < 2 && value.includes('\\'); level++) {
+    try {
+      value = JSON.parse(`"${value}"`);
+    } catch {
+      break;
+    }
+  }
+  return decodeHtml(value);
 }
 
 function decodeHtml(s: string): string {
@@ -385,39 +413,44 @@ export async function resolveReel(inputUrl: string): Promise<ReelMedia> {
     throw new ReelError('Please paste a valid Instagram reel or post link.', 400);
   }
 
-  // A ReelError thrown by a strategy that *did* reach the post (e.g. "no
-  // video", "login required") is more useful than the generic failure, so
-  // remember it while still giving the remaining strategies a chance.
-  let knownError: ReelError | null = null;
-  const attempt = async (fn: () => Promise<ReelMedia | null>) => {
+  // A ReelError from a strategy means it reached the post and got a definite
+  // answer ("no video", "login required"), so it propagates. Anything else is
+  // a blocked or changed endpoint: log it and move on to the next strategy.
+  const attempt = async <T>(label: string, fn: () => Promise<T | null> | T | null) => {
     try {
       return await fn();
     } catch (e) {
-      if (e instanceof ReelError) knownError = knownError ?? e;
-      else console.warn(`[reels] ${shortcode}: ${(e as Error)?.message ?? e}`);
+      if (e instanceof ReelError) throw e;
+      console.warn(`[reels] ${label} ${shortcode}: ${(e as Error)?.message ?? e}`);
       return null;
     }
   };
 
-  const session = await getWebSession().catch((e) => {
-    console.warn(`[reels] homepage fetch failed: ${(e as Error)?.message ?? e}`);
-    return null;
-  });
+  // 1) One request, no page load.
+  const direct = await attempt('graphql', () => resolveViaGraphql(selfIssuedSession(), shortcode));
+  if (direct) return direct;
 
-  if (session) {
-    const viaShortcode = await attempt(() => resolveViaShortcodeQuery(session, shortcode));
-    if (viaShortcode) return viaShortcode;
+  // 2) Pages that either carry the media inline or hand out real tokens.
+  const pages = [
+    { url: `https://www.instagram.com/reel/${shortcode}/`, extract: resolveFromReelPage },
+    { url: `https://www.instagram.com/reel/${shortcode}/embed/captioned/`, extract: resolveFromEmbedPage },
+  ];
+  for (const { url, extract } of pages) {
+    const page = await attempt('page', () => fetchPage(url));
+    if (!page) continue;
 
-    const viaMediaId = await attempt(() => resolveViaMediaIdQuery(session, shortcode));
-    if (viaMediaId) return viaMediaId;
+    const inline = await attempt('inline', () => extract(shortcode, page.html));
+    if (inline) return inline;
+
+    const session = page.session;
+    if (session) {
+      const viaTokens = await attempt('graphql', () => resolveViaGraphql(session, shortcode));
+      if (viaTokens) return viaTokens;
+    }
   }
 
-  const viaEmbed = await attempt(() => resolveViaEmbed(shortcode));
-  if (viaEmbed) return viaEmbed;
-
-  if (knownError) throw knownError;
   throw new ReelError(
-    'Could not fetch that reel. It may be private, removed, or Instagram is rate-limiting us. Please try again.',
+    'Could not fetch that reel. It may be private or removed, or Instagram is blocking our server right now. Please try again.',
     502
   );
 }

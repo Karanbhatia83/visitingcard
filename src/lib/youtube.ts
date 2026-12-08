@@ -19,6 +19,7 @@
 // need a signed-in account and are out of scope.
 
 import { Innertube, Log } from 'youtubei.js';
+import { upstreamFetch, usingProxy } from './upstream';
 
 Log.setLevel(Log.Level.NONE);
 
@@ -155,7 +156,7 @@ function getSession(fresh = false): Promise<Innertube> {
       retrieve_player: false,
       generate_session_locally: false,
       fetch: (input, init) =>
-        fetch(input, { ...init, signal: init?.signal ?? AbortSignal.timeout(API_TIMEOUT_MS) }),
+        upstreamFetch(input, { ...init, signal: init?.signal ?? AbortSignal.timeout(API_TIMEOUT_MS) }),
     }).catch((e) => {
       sessionPromise = null;
       throw e;
@@ -204,8 +205,13 @@ function playabilityError(ps: any): YouTubeError | null {
   const reason: string = ps?.reason || ps?.error_screen?.reason?.text || '';
 
   if (/not a bot/i.test(reason)) {
+    // YouTube's bot check is tied to the server's IP address. From a cloud
+    // host it does not clear by waiting; see DOWNLOADER_PROXY_URL in upstream.ts.
+    if (!usingProxy) {
+      console.warn('[youtube] bot check from this server IP; set DOWNLOADER_PROXY_URL');
+    }
     return new YouTubeError(
-      'YouTube is temporarily blocking requests from our server. Please try again in a minute.',
+      'YouTube is refusing downloads from our server right now (it asks cloud servers to sign in). Some videos still work, so try another link.',
       503
     );
   }
@@ -330,7 +336,7 @@ function fetchRange(
   signal?: AbortSignal
 ) {
   const timeout = AbortSignal.timeout(timeoutMs);
-  return fetch(`${url}&range=${start}-${end}`, {
+  return upstreamFetch(`${url}&range=${start}-${end}`, {
     headers: { Accept: '*/*' },
     cache: 'no-store',
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
